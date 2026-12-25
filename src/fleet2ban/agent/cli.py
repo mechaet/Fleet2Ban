@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -27,8 +28,12 @@ def _load(args: argparse.Namespace):
     overrides = {}
     if getattr(args, "hub_url", None):
         overrides["hub_url"] = args.hub_url
-    if getattr(args, "token", None):
-        overrides["token"] = args.token
+    token = getattr(args, "token", None) or os.environ.get("FLEET2BAN_TOKEN")
+    token_file = getattr(args, "token_file", None) or os.environ.get("FLEET2BAN_TOKEN_FILE")
+    if token_file:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+    if token:
+        overrides["token"] = token
     if getattr(args, "host_id", None):
         overrides["host_id"] = args.host_id
     return load_agent_config(_config_path(args), overrides or None)
@@ -50,6 +55,8 @@ def cmd_push(args: argparse.Namespace) -> int:
     config = _load(args)
     setup_logging(config.log_level)
     agent = BanPropAgent(config)
+    agent.state.load()
+    agent.retry_queue.load()
     try:
         result = agent.push(args.ip, args.jail, args.bantime_or_expires, reason=args.reason)
     except Exception as exc:  # noqa: BLE001
@@ -63,6 +70,8 @@ def cmd_unban(args: argparse.Namespace) -> int:
     config = _load(args)
     setup_logging(config.log_level)
     agent = BanPropAgent(config)
+    agent.state.load()
+    agent.retry_queue.load()
     try:
         result = agent.unban_local(args.ip, args.jail)
     except Exception as exc:  # noqa: BLE001
@@ -116,6 +125,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", "-c", help="path to banprop.yaml")
     parser.add_argument("--hub-url")
     parser.add_argument("--token")
+    parser.add_argument("--token-file")
     parser.add_argument("--host-id")
     sub = parser.add_subparsers(dest="command", required=True)
 

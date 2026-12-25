@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.2.0-alpha
+
+Security and reliability release addressing the 0.1.0-alpha code review.
+
+### Critical and high
+
+- The propagate jail now installs real firewall rules (`banaction = %(banaction_allports)s`, `action = %(action_)s`) and still omits the `banhub` push action.
+- Scoped IPv6 strings containing `%` are rejected. IPv4-mapped IPv6 addresses are unwrapped before `never_ban` checks on both hub and agent.
+- Self-signed certificates accept repeatable `--san` values, and `install-hub.sh` adds the hub hostname and IPs. `banhub run` refuses to start when a configured TLS cert or key is missing.
+- Hub adds a per-peer ban quota, caps peer ban TTLs (`max_ban_ttl`), and evicts from the heaviest reporter first when the global cap is reached. `banprop` resolves hub addresses into its effective `never_ban` set.
+- `banhub.conf` sets `norestored = 1` and a no-op `actionflush` so jail stop/restart does not withdraw every hub ban or re-report restored tickets with a fresh duration.
+
+### Reliability
+
+- Failed `push` / `unban` operations are stored in an atomic on-disk retry queue and drained by the daemon. Poll mode does not mark an IP as seen if the hub push failed.
+- Apply/unapply errors are isolated per address so one failure cannot abort a sync before state is saved.
+- Every sync reconciles `applied_remote` against the live `fleet2ban` jail ban list and re-applies missing bans after a Fail2Ban reload.
+- Bans are stored per `(ip, source_host, jail)` with schema migration from the 0.1.0 `(ip, source_host)` key. Unbanning one jail no longer clears another jail on the same host.
+- Source jails must attach `banhub[name=%(__name__)s]` so the real jail name is reported.
+- Installers propagate custom `--data-dir` into systemd `ReadWritePaths=` and custom `--config-dir` into units and `banhub.conf`.
+
+### Smaller security items
+
+- `banhub init --quiet` writes the admin token to a `0600` file and prints nothing to stdout.
+- `install-agent.sh` accepts `--token-file`, `FLEET2BAN_TOKEN`, stdin, or a prompt; `--token` remains for compatibility and emits a warning.
+- Unauthenticated `GET /v1/health` is a cheap liveness probe. Fleet counters moved to authenticated `GET /v1/stats`.
+- Request bodies, `reason` strings, and peer metadata have size limits.
+- FastAPI `/docs`, `/redoc`, and `/openapi.json` are disabled unless `enable_docs: true`.
+
+## 0.1.0
+
+Initial Fleet2Ban release: `banhub` orchestrator, `banprop` agent, packaging, installers, and tests.

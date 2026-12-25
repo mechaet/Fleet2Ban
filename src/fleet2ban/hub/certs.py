@@ -2,9 +2,24 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import subprocess
 from pathlib import Path
+
+
+def normalize_san(value: str) -> str:
+    text = str(value).strip()
+    if not text:
+        raise ValueError("empty SAN entry")
+    upper = text.upper()
+    if upper.startswith("DNS:") or upper.startswith("IP:"):
+        return text
+    try:
+        ipaddress.ip_address(text)
+        return f"IP:{text}"
+    except ValueError:
+        return f"DNS:{text}"
 
 
 def generate_self_signed(
@@ -19,9 +34,9 @@ def generate_self_signed(
     cert.parent.mkdir(parents=True, exist_ok=True)
     key.parent.mkdir(parents=True, exist_ok=True)
 
-    sans = ["DNS:localhost", "DNS:" + common_name, "IP:127.0.0.1"]
+    sans = ["DNS:localhost", "DNS:" + common_name, "IP:127.0.0.1", "IP:::1"]
     if extra_sans:
-        sans.extend(extra_sans)
+        sans.extend(normalize_san(item) for item in extra_sans)
     san_value = ",".join(dict.fromkeys(sans))
 
     cmd = [
@@ -47,3 +62,13 @@ def generate_self_signed(
     os.chmod(key, 0o600)
     os.chmod(cert, 0o644)
     return cert, key
+
+
+def certificate_sans(cert_path: str | Path) -> str:
+    completed = subprocess.run(
+        ["openssl", "x509", "-in", str(cert_path), "-noout", "-ext", "subjectAltName"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout

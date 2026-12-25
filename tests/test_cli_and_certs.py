@@ -45,8 +45,13 @@ def test_hub_init_and_token_cli(tmp_path: Path, capsys) -> None:
         f"database: {db_path}\nadmin_token_file: {token_path}\nlisten_port: 8443\n",
         encoding="utf-8",
     )
-    assert hub_main(["--config", str(config_path), "init", "--admin-token-file", str(token_path), "--quiet"]) == 0
+    assert hub_main(["--config", str(config_path), "init", "--token-file", str(token_path), "--quiet"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
     assert token_path.exists()
+    token_text = token_path.read_text(encoding="utf-8").strip()
+    assert token_text
+    assert oct(token_path.stat().st_mode & 0o777) == "0o600"
     db = Database(str(db_path))
     db.init_schema()
     assert db.has_admin_token()

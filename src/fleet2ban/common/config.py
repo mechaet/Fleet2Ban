@@ -43,19 +43,37 @@ class HubConfig:
     jail_regex: str = DEFAULT_JAIL_REGEX
     jail_allowlist: list[str] = field(default_factory=list)
     max_bans: int = 100000
+    max_bans_per_peer: int = 10000
+    max_ban_ttl: int = 604800
     rate_limit_posts: int = 60
     rate_limit_window_seconds: int = 60
     peer_online_seconds: int = 90
     log_level: str = "INFO"
     admin_token_file: str | None = "/etc/fleet2ban/admin.token"
+    enable_docs: bool = False
+    max_request_bytes: int = 16384
+    max_reason_length: int = 256
+    max_metadata_bytes: int = 2048
+    max_version_length: int = 64
 
     def __post_init__(self) -> None:
         self.never_ban = merge_never_ban(DEFAULT_NEVER_BAN, self.never_ban)
         self.listen_port = int(self.listen_port)
         self.max_bans = int(self.max_bans)
+        self.max_bans_per_peer = int(self.max_bans_per_peer)
+        self.max_ban_ttl = int(self.max_ban_ttl)
         self.rate_limit_posts = int(self.rate_limit_posts)
         self.rate_limit_window_seconds = int(self.rate_limit_window_seconds)
         self.peer_online_seconds = int(self.peer_online_seconds)
+        self.enable_docs = bool(self.enable_docs)
+        self.max_request_bytes = int(self.max_request_bytes)
+        self.max_reason_length = int(self.max_reason_length)
+        self.max_metadata_bytes = int(self.max_metadata_bytes)
+        self.max_version_length = int(self.max_version_length)
+        if self.tls_cert in {"", "null", "None"}:
+            self.tls_cert = None
+        if self.tls_key in {"", "null", "None"}:
+            self.tls_key = None
 
 
 @dataclass
@@ -73,7 +91,10 @@ class AgentConfig:
     poll_interval_seconds: float = 15.0
     heartbeat_interval_seconds: float = 30.0
     expire_interval_seconds: float = 5.0
+    hub_resolve_interval_seconds: float = 60.0
+    retry_interval_seconds: float = 5.0
     state_file: str = "/var/lib/fleet2ban/banprop-state.json"
+    retry_queue_file: str | None = None
     fail2ban_client: str = "fail2ban-client"
     default_bantime: int = 600
     request_timeout_seconds: float = 10.0
@@ -87,6 +108,11 @@ class AgentConfig:
         self.hub_url = str(self.hub_url).rstrip("/")
         self.default_bantime = int(self.default_bantime)
         self.tls_insecure = bool(self.tls_insecure)
+        if self.ca_bundle in {"", "null", "None"}:
+            self.ca_bundle = None
+        if not self.retry_queue_file:
+            state = Path(self.state_file)
+            self.retry_queue_file = str(state.with_name(state.stem + "-retry.json"))
 
 
 def load_hub_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> HubConfig:

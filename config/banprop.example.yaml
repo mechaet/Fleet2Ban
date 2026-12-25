@@ -40,6 +40,9 @@ heartbeat_interval_seconds: 30
 expire_interval_seconds: 5
 
 state_file: /var/lib/fleet2ban/banprop-state.json
+retry_queue_file: /var/lib/fleet2ban/banprop-state-retry.json
+hub_resolve_interval_seconds: 60
+retry_interval_seconds: 5
 fail2ban_client: fail2ban-client
 
 # Used when fail2ban does not pass a bantime (poll mode default).

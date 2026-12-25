@@ -11,7 +11,6 @@ from typing import Any, Iterable
 
 from fleet2ban.common.auth import generate_token, hash_token, hashes_equal
 from fleet2ban.common.timeutil import (
-    expiry_sort_key,
     is_expired,
     later_expiry,
     parse_timestamp,
@@ -19,7 +18,14 @@ from fleet2ban.common.timeutil import (
     utcnow,
 )
 
+SCHEMA_VERSION = 2
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bans (
     ip TEXT NOT NULL,
     source_host TEXT NOT NULL,
@@ -28,7 +34,7 @@ CREATE TABLE IF NOT EXISTS bans (
     expires_at TEXT,
     reason TEXT,
     updated_at TEXT NOT NULL,
-    PRIMARY KEY (ip, source_host)
+    PRIMARY KEY (ip, source_host, jail)
 );
 
 CREATE TABLE IF NOT EXISTS peers (
@@ -50,6 +56,7 @@ CREATE TABLE IF NOT EXISTS tokens (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bans_expires ON bans(expires_at);
+CREATE INDEX IF NOT EXISTS idx_bans_source ON bans(source_host);
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(token_hash);
 """
 
@@ -93,10 +100,61 @@ class Database:
     def init_schema(self) -> None:
         with self._lock:
             self.conn.executescript(SCHEMA)
+            self._migrate_locked()
             self.conn.commit()
 
     def _execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         return self.conn.execute(sql, tuple(params))
+
+    def _table_exists(self, name: str) -> bool:
+        row = self._execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
+    def _pk_columns(self, table: str) -> list[str]:
+        rows = self._execute(f"PRAGMA table_info({table})").fetchall()
+        ranked = sorted((row for row in rows if int(row["pk"]) > 0), key=lambda row: int(row["pk"]))
+        return [row["name"] for row in ranked]
+
+    def _migrate_locked(self) -> None:
+        if not self._table_exists("bans"):
+            self._execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            return
+        pk = self._pk_columns("bans")
+        if pk == ["ip", "source_host"]:
+            self._execute(
+                """
+                CREATE TABLE bans_v2 (
+                    ip TEXT NOT NULL,
+                    source_host TEXT NOT NULL,
+                    jail TEXT NOT NULL,
+                    banned_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    reason TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (ip, source_host, jail)
+                )
+                """
+            )
+            self._execute(
+                """
+                INSERT OR REPLACE INTO bans_v2 (ip, source_host, jail, banned_at, expires_at, reason, updated_at)
+                SELECT ip, source_host, jail, banned_at, expires_at, reason, updated_at FROM bans
+                """
+            )
+            self._execute("DROP TABLE bans")
+            self._execute("ALTER TABLE bans_v2 RENAME TO bans")
+            self._execute("CREATE INDEX IF NOT EXISTS idx_bans_expires ON bans(expires_at)")
+            self._execute("CREATE INDEX IF NOT EXISTS idx_bans_source ON bans(source_host)")
+        self._execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
 
     # --- tokens ---
 
@@ -210,6 +268,11 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def count_peers(self) -> int:
+        with self._lock:
+            row = self._execute("SELECT COUNT(*) AS n FROM peers").fetchone()
+        return int(row["n"])
+
     # --- bans ---
 
     def purge_expired(self, now: datetime | None = None) -> int:
@@ -222,6 +285,22 @@ class Database:
             )
             self.conn.commit()
             return cur.rowcount
+
+    def ban_exists(self, ip: str, source_host: str, jail: str) -> bool:
+        with self._lock:
+            row = self._execute(
+                "SELECT 1 FROM bans WHERE ip = ? AND source_host = ? AND jail = ?",
+                (ip, source_host, jail),
+            ).fetchone()
+        return row is not None
+
+    def count_peer_bans(self, source_host: str) -> int:
+        with self._lock:
+            row = self._execute(
+                "SELECT COUNT(*) AS n FROM bans WHERE source_host = ?",
+                (source_host,),
+            ).fetchone()
+        return int(row["n"])
 
     def upsert_ban(
         self,
@@ -238,8 +317,7 @@ class Database:
                 """
                 INSERT INTO bans (ip, source_host, jail, banned_at, expires_at, reason, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ip, source_host) DO UPDATE SET
-                    jail = excluded.jail,
+                ON CONFLICT(ip, source_host, jail) DO UPDATE SET
                     banned_at = excluded.banned_at,
                     expires_at = excluded.expires_at,
                     reason = excluded.reason,
@@ -250,9 +328,15 @@ class Database:
             self.conn.commit()
         return BanRow(ip=ip, source_host=source_host, jail=jail, banned_at=banned_at, expires_at=expires_at, reason=reason)
 
-    def delete_source_ban(self, ip: str, source_host: str) -> int:
+    def delete_source_ban(self, ip: str, source_host: str, jail: str | None = None) -> int:
         with self._lock:
-            cur = self._execute("DELETE FROM bans WHERE ip = ? AND source_host = ?", (ip, source_host))
+            if jail:
+                cur = self._execute(
+                    "DELETE FROM bans WHERE ip = ? AND source_host = ? AND jail = ?",
+                    (ip, source_host, jail),
+                )
+            else:
+                cur = self._execute("DELETE FROM bans WHERE ip = ? AND source_host = ?", (ip, source_host))
             self.conn.commit()
             return cur.rowcount
 
@@ -267,32 +351,57 @@ class Database:
             row = self._execute("SELECT COUNT(*) AS n FROM bans").fetchone()
         return int(row["n"])
 
+    def count_active_ips(self, now: datetime | None = None) -> int:
+        current = now or utcnow()
+        iso_now = to_iso(current)
+        with self._lock:
+            row = self._execute(
+                """
+                SELECT COUNT(DISTINCT ip) AS n FROM bans
+                WHERE expires_at IS NULL OR expires_at > ?
+                """,
+                (iso_now,),
+            ).fetchone()
+        return int(row["n"])
+
     def enforce_cap(self, max_bans: int) -> int:
-        """Evict earliest-expiring (then oldest) rows until under the cap."""
+        """Evict from the heaviest reporter first, preferring that peer's longest bans."""
         evicted = 0
         with self._lock:
             while True:
                 count = int(self._execute("SELECT COUNT(*) AS n FROM bans").fetchone()["n"])
-                overflow = count - max_bans
-                if overflow <= 0:
+                if count <= max_bans:
+                    break
+                heavy = self._execute(
+                    """
+                    SELECT source_host, COUNT(*) AS n
+                    FROM bans
+                    GROUP BY source_host
+                    ORDER BY n DESC, source_host ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if heavy is None:
                     break
                 rows = self._execute(
-                    "SELECT ip, source_host, expires_at, banned_at FROM bans"
+                    "SELECT ip, source_host, jail, expires_at, banned_at FROM bans WHERE source_host = ?",
+                    (heavy["source_host"],),
                 ).fetchall()
-                ranked = sorted(
+                if not rows:
+                    break
+                victim = max(
                     rows,
                     key=lambda row: (
-                        expiry_sort_key(parse_timestamp(row["expires_at"])),
-                        parse_timestamp(row["banned_at"]).timestamp() if parse_timestamp(row["banned_at"]) else 0.0,
+                        1 if row["expires_at"] is None else 0,
+                        parse_timestamp(row["expires_at"]).timestamp() if parse_timestamp(row["expires_at"]) else 0.0,
+                        -(parse_timestamp(row["banned_at"]).timestamp() if parse_timestamp(row["banned_at"]) else 0.0),
                     ),
                 )
-                victims = ranked[:overflow]
-                for victim in victims:
-                    self._execute(
-                        "DELETE FROM bans WHERE ip = ? AND source_host = ?",
-                        (victim["ip"], victim["source_host"]),
-                    )
-                    evicted += 1
+                self._execute(
+                    "DELETE FROM bans WHERE ip = ? AND source_host = ? AND jail = ?",
+                    (victim["ip"], victim["source_host"], victim["jail"]),
+                )
+                evicted += 1
                 self.conn.commit()
         return evicted
 
@@ -332,10 +441,12 @@ class Database:
                 expires = later_expiry(expires, item.expires_at)
             banned_at = min(item.banned_at for item in rows)
             source_hosts = sorted({item.source_host for item in rows})
+            jails = sorted({item.jail for item in rows})
             aggregated.append(
                 {
                     "ip": ip,
                     "jail": winner.jail,
+                    "jails": jails,
                     "source_host": winner.source_host,
                     "source_hosts": source_hosts,
                     "banned_at": to_iso(banned_at),

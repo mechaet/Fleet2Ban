@@ -31,9 +31,17 @@ never_ban:
 jail_regex: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
 jail_allowlist: []
 
-# Cap on stored (ip, source_host) rows. Oldest / earliest-expiring rows are
-# evicted when the cap is exceeded.
+# Cap on stored (ip, source_host, jail) rows. When the cap is reached the
+# hub evicts from the heaviest reporter first, preferring that peer's
+# longest / infinite bans so one compromised peer cannot wipe others.
 max_bans: 100000
+
+# Maximum stored ban rows a single peer may hold.
+max_bans_per_peer: 10000
+
+# Peer-reported bans longer than this (seconds) are capped. Infinite peer
+# bans are converted to this TTL. Default is 7 days.
+max_ban_ttl: 604800
 
 # Per-peer POST /v1/bans rate limit (sliding window).
 rate_limit_posts: 60
@@ -41,5 +49,13 @@ rate_limit_window_seconds: 60
 
 # A peer is considered online if it was seen within this many seconds.
 peer_online_seconds: 90
+
+# FastAPI /docs, /redoc, and /openapi.json stay disabled unless this is true.
+enable_docs: false
+
+# Request and field size limits.
+max_request_bytes: 16384
+max_reason_length: 256
+max_metadata_bytes: 2048
 
 log_level: INFO

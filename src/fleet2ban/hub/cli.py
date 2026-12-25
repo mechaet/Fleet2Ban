@@ -38,24 +38,47 @@ def _open_db(config: HubConfig) -> Database:
 def _write_secret(path: str, value: str) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(value + "\n", encoding="utf-8")
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(value + "\n")
     os.chmod(target, 0o600)
+
+
+def resolve_tls_files(config: HubConfig) -> tuple[str | None, str | None]:
+    """Return cert/key paths, or raise ValueError if TLS is configured but files are missing."""
+    cert = config.tls_cert
+    key = config.tls_key
+    if not cert and not key:
+        return None, None
+    if not cert or not key:
+        raise ValueError("both tls_cert and tls_key must be set to enable TLS")
+    missing = [path for path in (cert, key) if not Path(path).is_file()]
+    if missing:
+        raise ValueError(
+            "TLS is configured but certificate or key file is missing: " + ", ".join(missing)
+        )
+    return cert, key
 
 
 def cmd_init(args: argparse.Namespace) -> int:
     config = _load(args)
     db = _open_db(config)
     created = None
+    token_file = args.token_file or args.admin_token_file or config.admin_token_file
     if not db.has_admin_token():
         _record, created = db.create_token("admin", "admin", None)
-        token_file = args.admin_token_file or config.admin_token_file
         if token_file:
             _write_secret(token_file, created)
+        elif args.quiet:
+            db.close()
+            print("quiet init requires --token-file or admin_token_file", file=sys.stderr)
+            return 2
     db.close()
     if created:
+        if args.quiet:
+            return 0
         print(created)
-        if not args.quiet:
-            print("admin token generated; store it securely", file=sys.stderr)
+        print("admin token generated; store it securely", file=sys.stderr)
     elif not args.quiet:
         print("database already initialized", file=sys.stderr)
     return 0
@@ -70,12 +93,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not db.has_admin_token():
         print("no admin token found; run `banhub init` first", file=sys.stderr)
         return 2
-    app = create_app(config, db)
-    ssl_certfile = config.tls_cert if config.tls_cert and Path(config.tls_cert).exists() else None
-    ssl_keyfile = config.tls_key if config.tls_key and Path(config.tls_key).exists() else None
-    if bool(config.tls_cert) != bool(config.tls_key):
-        print("both tls_cert and tls_key must be set to enable TLS", file=sys.stderr)
+    try:
+        ssl_certfile, ssl_keyfile = resolve_tls_files(config)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        db.close()
         return 2
+    app = create_app(config, db)
     uvicorn.run(
         app,
         host=config.listen_host,
@@ -171,8 +195,14 @@ def cmd_health(args: argparse.Namespace) -> int:
 
 
 def cmd_gen_cert(args: argparse.Namespace) -> int:
-    cert, key = generate_self_signed(args.cert, args.key, common_name=args.cn, days=args.days)
-    print(json.dumps({"cert": str(cert), "key": str(key)}))
+    cert, key = generate_self_signed(
+        args.cert,
+        args.key,
+        common_name=args.cn,
+        days=args.days,
+        extra_sans=list(args.san or []),
+    )
+    print(json.dumps({"cert": str(cert), "key": str(key), "sans": list(args.san or [])}))
     return 0
 
 
@@ -183,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     init = sub.add_parser("init", help="initialize SQLite schema and admin token")
     init.add_argument("--admin-token-file", help="write generated admin token to this path")
+    init.add_argument("--token-file", help="alias for --admin-token-file")
     init.add_argument("--quiet", action="store_true")
     init.set_defaults(func=cmd_init)
 
@@ -222,6 +253,7 @@ def build_parser() -> argparse.ArgumentParser:
     cert.add_argument("--key", required=True)
     cert.add_argument("--cn", default="banhub")
     cert.add_argument("--days", type=int, default=825)
+    cert.add_argument("--san", action="append", default=[], help="extra SAN (hostname or IP); repeatable")
     cert.set_defaults(func=cmd_gen_cert)
 
     return parser

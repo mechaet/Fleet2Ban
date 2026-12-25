@@ -32,11 +32,11 @@ class StubHub:
         self.reported.append(body)
         return body
 
-    def unban(self, ip: str) -> dict:
+    def unban(self, ip: str, jail: str | None = None) -> dict:
         if self.fail:
             raise HubError("hub down")
         self.unbanned.append(ip)
-        return {"ip": ip, "removed": 1}
+        return {"ip": ip, "jail": jail, "removed": 1}
 
     def heartbeat(self) -> dict:
         if self.fail:
