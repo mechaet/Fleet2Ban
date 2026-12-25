@@ -287,7 +287,8 @@ def test_poll_failure_does_not_mark_seen(tmp_path: Path) -> None:
     agent = BanPropAgent(config, hub=hub, fail2ban=fake, state=AgentState(config.state_file))
     agent.state.load()
     agent.poll_local_jails()
-    assert "203.0.113.55" not in (agent.state.local_seen.get("sshd") or [])
+    # Failed push is queued, so poll mode marks the IP seen and lets the retry queue own delivery.
+    assert "203.0.113.55" in (agent.state.local_seen.get("sshd") or [])
 
 
 def test_per_address_error_isolation(tmp_path: Path) -> None:

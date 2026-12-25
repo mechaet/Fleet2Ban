@@ -41,6 +41,7 @@ expire_interval_seconds: 5
 
 state_file: /var/lib/fleet2ban/banprop-state.json
 retry_queue_file: /var/lib/fleet2ban/banprop-state-retry.json
+hub_ips_file: /var/lib/fleet2ban/hub_ips.json
 hub_resolve_interval_seconds: 60
 retry_interval_seconds: 5
 retry_drain_batch: 16

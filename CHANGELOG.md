@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.2-alpha
+
+Follow-up fixes from the 0.2.1-alpha review.
+
+- A jail-less `banprop unban <ip>` now supersedes every queued operation for that IP, including jail-specific pushes waiting on backoff.
+- Poll mode marks a failed push as seen once it is queued, so later polls do not refresh the ban expiry. If the local ban lifts during a hub outage, poll mode emits an unban that supersedes the queued push.
+- Retry-queue drain stops at the first connection or timeout error instead of walking the rest of the batch.
+- Peer quota rejections stay retryable with backoff until the ban's own `expires_at` passes. Validation `400`/`422` and auth/permission `403`/`404` errors are still dropped.
+- Cached hub IPs are stored in a separate `hub_ips.json` file so short-lived `banprop push` / `unban` commands never rewrite the daemon state file.
+
 ## 0.2.1-alpha
 
 Follow-up fixes from the 0.2.0-alpha review.
