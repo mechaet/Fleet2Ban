@@ -86,14 +86,24 @@ class FakeFail2ban:
     def __init__(self) -> None:
         self.bans: dict[str, set[str]] = {}
         self.calls: list[tuple[str, str, str]] = []
+        self.fail_ban: set[str] = set()
+        self.fail_unban: set[str] = set()
 
     def banip(self, jail: str, ip: str) -> None:
         self.calls.append(("banip", jail, ip))
+        if ip in self.fail_ban:
+            raise RuntimeError(f"banip failed for {ip}")
         self.bans.setdefault(jail, set()).add(ip)
 
     def unbanip(self, jail: str, ip: str) -> None:
         self.calls.append(("unbanip", jail, ip))
+        if ip in self.fail_unban:
+            raise RuntimeError(f"unbanip failed for {ip}")
         self.bans.setdefault(jail, set()).discard(ip)
+
+    def reload_jail(self, jail: str) -> None:
+        """Simulate a fail2ban reload that drops runtime bans."""
+        self.bans[jail] = set()
 
     def list_jails(self) -> list[str]:
         return sorted(self.bans)

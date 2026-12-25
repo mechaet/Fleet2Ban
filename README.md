@@ -21,18 +21,20 @@ When one host bans an attacker, every other host in the fleet drops that address
 
 - `GET /v1/bans` — union of active bans, aggregated by IP
 - `POST /v1/bans` — a peer reports a local ban
-- `DELETE /v1/bans/{ip}` — per-source unban; `?global=true` (admin) clears every source
+- `DELETE /v1/bans/{ip}` — per-source unban (`?jail=` removes only that jail); `?global=true` (admin) clears every source
 - `GET /v1/peers`, `POST /v1/peers` — registration and heartbeat
-- `GET /v1/health` — liveness plus active-ban and peer counts
+- `GET /v1/health` — cheap unauthenticated liveness (`status`, `version`)
+- `GET /v1/stats` — authenticated fleet counters (active bans, registered/online peers)
 - Admin token routes under `/v1/admin/tokens` for create / list / revoke
 
-Bans are stored keyed by `(ip, source_host)` so two hosts banning the same address stay independent. `GET /v1/bans` returns `source_hosts` and `max(expires_at)` so the longest remaining ban wins. An infinite expiry (`null` / fail2ban `bantime = -1`) outranks any finite timestamp.
+Bans are stored keyed by `(ip, source_host, jail)` so two hosts, or two jails on the same host, stay independent. `GET /v1/bans` returns `source_hosts`, `jails`, and `max(expires_at)` so the longest remaining ban wins. Peer-reported infinite bans are capped by `max_ban_ttl`.
 
 **banprop**
 
 - **Push:** Fail2Ban `action.d/banhub.conf` calls `banprop push <ip> <jail> [bantime_or_expires]` on ban and `banprop unban <ip> <jail>` on unban. Polling mode inspects `fail2ban-client status <jail>` when the action is not installed.
-- **Pull:** periodically fetches the hub union, drops expired rows, diffs against persisted `applied_remote` state, and applies or unapplies deltas.
-- **Loop safety:** remote bans go into `propagate_jail` (default `fleet2ban`) with `bantime = -1` and **no** banhub action. `banprop` tracks each remote `expires_at` and runs `fail2ban-client set fleet2ban unbanip <ip>` when the TTL passes or the hub drops the ban.
+- **Pull:** periodically fetches the hub union, drops expired rows, diffs against persisted `applied_remote` state, applies or unapplies deltas, and reconciles against the live `fleet2ban` jail so a Fail2Ban reload cannot leave silent gaps.
+- **Loop safety:** remote bans go into `propagate_jail` (default `fleet2ban`) with `bantime = -1`, a real firewall `action = %(action_)s`, and **no** banhub action. `banprop` tracks each remote `expires_at` and runs `fail2ban-client set fleet2ban unbanip <ip>` when the TTL passes or the hub drops the ban.
+- **Hub self-protection:** `banprop` resolves the hub hostname/IPs (on sync and periodically) and adds them to the effective `never_ban` set.
 - **Self-exclusion:** if `source_hosts` contains only this host, the ban is not applied to the propagate jail.
 - **Outage tolerance:** the last-known set stays in force, local TTLs keep expiring, and sync resumes when the hub returns. Startup bootstraps by pulling the full union.
 
@@ -89,6 +91,7 @@ sudo ./scripts/install-hub.sh \
   --listen-host 0.0.0.0 \
   --listen-port 8443 \
   --self-signed \
+  --san banhub.example.internal \
   --never-ban 10.0.0.0/8
 ```
 
@@ -97,6 +100,7 @@ Useful flags:
 | Flag | Meaning |
 | --- | --- |
 | `--tls-cert` / `--tls-key` | Use certificates from an external cert manager |
+| `--san NAME` | Extra self-signed SAN hostname or IP (repeatable). The installer also adds the hub hostname and local IPs. |
 | `--no-tls` | Lab-only HTTP listener |
 | `--never-ban CIDR` | Extra protected range (repeatable) |
 | `--no-start` | Write files without enabling the unit |
@@ -121,9 +125,10 @@ sudo /opt/fleet2ban/venv/bin/banhub --config /etc/fleet2ban/banhub.yaml \
 ### Peer node
 
 ```bash
+# Preferred: token from a file, environment, or stdin — not argv.
 sudo ./scripts/install-agent.sh \
   --hub-url https://banhub.example.internal:8443 \
-  --token "$PEER_TOKEN" \
+  --token-file /root/web-1.token \
   --host-id web-1 \
   --mode action \
   --ca-bundle /etc/fleet2ban/tls/hub-ca.pem \
@@ -131,16 +136,23 @@ sudo ./scripts/install-agent.sh \
   --local-jail sshd
 ```
 
-`--mode action` installs `action.d/banhub.conf`. Attach it to the jails you want propagated, for example in `jail.local`:
+`--mode action` installs `action.d/banhub.conf`. Attach it to the jails you want propagated, and always pass the real jail name:
 
 ```ini
 [sshd]
 enabled = true
 action  = %(action_)s
-          banhub
+          banhub[name=%(__name__)s]
 ```
 
-Do **not** attach `banhub` to the `fleet2ban` jail. That jail is installed automatically with `bantime = -1` and an empty action list.
+Do **not** attach `banhub` to the `fleet2ban` jail. That jail is installed automatically with `bantime = -1` and a firewall action (`%(action_)s`) so propagated bans actually drop traffic.
+
+### Fail2Ban restart behavior
+
+`action.d/banhub.conf` sets:
+
+- `norestored = 1` — bans restored from the Fail2Ban database after a restart are **not** pushed to the hub again with a fresh duration.
+- `actionflush = true` — stopping or flushing a jail runs a no-op instead of `actionunban` for every active ticket, so a Fail2Ban restart does not withdraw the fleet-wide ban set. Local source-jail firewall rules are still managed by Fail2Ban; `banprop` keeps applying the last-known remote set and re-syncs when the hub is reachable.
 
 `--mode poll` skips the action file. The agent then polls `fail2ban-client status` for `local_jails` (or every jail except `fleet2ban`).
 
@@ -225,7 +237,7 @@ In both modes the pull loop, TTL expiry, self-exclusion, and `never_ban` checks 
 
 **TLS**
 
-- Hub: set `tls_cert` and `tls_key` to files issued by Let’s Encrypt, step-ca, or an internal PKI. `banhub gen-cert` writes a self-signed pair for lab use.
+- Hub: set `tls_cert` and `tls_key` to files issued by Let’s Encrypt, step-ca, or an internal PKI. If either path is configured but missing, `banhub run` refuses to start (no silent HTTP fallback). `banhub gen-cert --san HOST --san IP` writes a self-signed pair whose SANs include the hub hostname and addresses so peers can verify TLS without `tls_insecure`.
 - Agent: TLS verification is on by default. Point `ca_bundle` at the hub CA or self-signed cert. `tls_insecure: true` disables verification and should stay off in production.
 
 **never_ban**
@@ -243,7 +255,9 @@ Additional hub controls:
 - Jail names must match `jail_regex` and, if set, `jail_allowlist`
 - IPv4/IPv6 addresses are parsed with the stdlib `ipaddress` module
 - Per-peer `POST /v1/bans` rate limit (default 60 / 60s)
-- Stored-ban cap (default 100000) with eviction of the earliest-expiring, then oldest, rows
+- Stored-ban cap (default 100000) that evicts from the heaviest reporter first
+- Per-peer ban quota (`max_bans_per_peer`) and peer TTL cap (`max_ban_ttl`)
+- Request body, `reason`, and metadata size limits; API docs disabled unless `enable_docs: true`
 
 ## Inventory rollout
 
@@ -277,6 +291,8 @@ journalctl -u banprop -f
 banhub --config /etc/fleet2ban/banhub.yaml health --insecure
 banprop --config /etc/fleet2ban/banprop.yaml health
 fail2ban-client status fleet2ban
+# Authenticated fleet counters:
+curl -sk -H "Authorization: Bearer $ADMIN_TOKEN" https://127.0.0.1:8443/v1/stats
 ```
 
 | Symptom | What to check |
@@ -297,9 +313,11 @@ State file: `/var/lib/fleet2ban/banprop-state.json` (`applied_remote`). Delete i
 pip install -e ".[dev]"
 pytest
 bash -n scripts/*.sh
+# Optional, when fail2ban is installed:
+bash scripts/e2e-fail2ban.sh
 ```
 
-Tests cover multi-source dedup with `max(expires_at)`, per-source vs global unban, self-exclusion, TTL expiry, `never_ban` on hub and agent, IP/jail validation, rate limiting, ban-cap eviction, and a live hub with two simulated peers (push, propagate, unban, TTL, outage recovery, bootstrap).
+Tests cover multi-source and multi-jail tracking, scoped/mapped IP rejection, TLS SAN verification, fail-closed TLS startup, peer quotas, retry queues, Fail2Ban reload reconciliation, cheap health, size limits, and a live hub with two simulated peers. See `CHANGELOG.md` for the 0.2.0-alpha review fixes.
 
 ## Configuration examples
 

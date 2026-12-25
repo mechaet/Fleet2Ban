@@ -19,9 +19,9 @@ def test_health_unauthenticated(client: TestClient) -> None:
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert "active_bans" in body
-    assert "registered_peers" in body
-    assert "online_peers" in body
+    assert "version" in body
+    assert "active_bans" not in body
+    assert "registered_peers" not in body
 
 
 def test_auth_required(client: TestClient) -> None:
@@ -169,11 +169,12 @@ def test_rate_limiting(tmp_path, tokens) -> None:
     db.close()
 
 
-def test_ban_cap_evicts_earliest_expiring(tmp_path) -> None:
+def test_ban_cap_evicts_heaviest_reporter_longest_ban(tmp_path) -> None:
     config = HubConfig(
         database=str(tmp_path / "cap.sqlite"),
         never_ban=["127.0.0.0/8", "::1/128"],
         max_bans=2,
+        max_bans_per_peer=100,
         rate_limit_posts=100,
         admin_token_file=None,
         tls_cert=None,
@@ -194,8 +195,9 @@ def test_ban_cap_evicts_earliest_expiring(tmp_path) -> None:
         assert posted.status_code == 200
         assert posted.json()["evicted"] >= 1
         ips = {item["ip"] for item in client.get("/v1/bans", headers=auth_header(admin)).json()["bans"]}
-        assert "203.0.113.1" not in ips
-        assert "203.0.113.3" in ips
+        # Single reporter: evict that peer's longest remaining ban.
+        assert "203.0.113.3" not in ips
+        assert "203.0.113.1" in ips
         assert len(ips) == 2
     db.close()
 
@@ -225,8 +227,10 @@ def test_peer_register_and_list(client: TestClient, tokens: dict[str, str]) -> N
     hosts = {peer["host_id"] for peer in listed.json()["peers"]}
     assert "peer-a" in hosts
     health = client.get("/v1/health").json()
-    assert health["registered_peers"] >= 1
-    assert health["online_peers"] >= 1
+    assert health["status"] == "ok"
+    stats = client.get("/v1/stats", headers=auth_header(tokens["admin"])).json()
+    assert stats["registered_peers"] >= 1
+    assert stats["online_peers"] >= 1
 
 
 def test_token_revoke(client: TestClient, tokens: dict[str, str], db: Database) -> None:
@@ -259,9 +263,10 @@ def test_rate_limiter_window() -> None:
 
 def test_infinite_expiry_wins_aggregation(client: TestClient, tokens: dict[str, str]) -> None:
     finite = ban_payload(source_host="peer-a", ttl_seconds=60)
+    # Admin may store an unbounded ban; peer infinite bans are capped by max_ban_ttl.
     infinite = ban_payload(source_host="peer-b", ttl_seconds=None)
     client.post("/v1/bans", json=finite, headers=auth_header(tokens["peer-a"]))
-    client.post("/v1/bans", json=infinite, headers=auth_header(tokens["peer-b"]))
+    client.post("/v1/bans", json=infinite, headers=auth_header(tokens["admin"]))
     item = client.get("/v1/bans", headers=auth_header(tokens["admin"])).json()["bans"][0]
     assert item["expires_at"] is None
     assert set(item["source_hosts"]) == {"peer-a", "peer-b"}

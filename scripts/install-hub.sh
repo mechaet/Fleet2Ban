@@ -17,6 +17,7 @@ TLS_CERT=""
 TLS_KEY=""
 START_SERVICE=1
 NEVER_BAN=()
+SANS=()
 REPO_ROOT=""
 
 usage() {
@@ -34,6 +35,7 @@ Usage: install-hub.sh [options]
   --tls-cert PATH        Use an existing certificate (external cert manager)
   --tls-key PATH         Use an existing private key
   --never-ban CIDR       Extra never_ban entry (repeatable)
+  --san NAME             Extra TLS SAN hostname or IP (repeatable)
   --no-start             Install files but do not enable/start the service
   --repo DIR             Source tree to install from (default: parent of this script)
   -h, --help             Show this help
@@ -53,6 +55,7 @@ while [[ $# -gt 0 ]]; do
     --tls-cert) TLS_CERT="$2"; ENABLE_TLS=1; SELF_SIGNED=0; shift 2 ;;
     --tls-key) TLS_KEY="$2"; ENABLE_TLS=1; SELF_SIGNED=0; shift 2 ;;
     --never-ban) NEVER_BAN+=("$2"); shift 2 ;;
+    --san) SANS+=("$2"); shift 2 ;;
     --no-start) START_SERVICE=0; shift ;;
     --repo) REPO_ROOT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -122,9 +125,15 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "jail_regex: \"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$\""
     echo "jail_allowlist: []"
     echo "max_bans: 100000"
+    echo "max_bans_per_peer: 10000"
+    echo "max_ban_ttl: 604800"
     echo "rate_limit_posts: 60"
     echo "rate_limit_window_seconds: 60"
     echo "peer_online_seconds: 90"
+    echo "enable_docs: false"
+    echo "max_request_bytes: 16384"
+    echo "max_reason_length: 256"
+    echo "max_metadata_bytes: 2048"
     echo "log_level: INFO"
   } > "${CONFIG_FILE}"
   chown root:fleet2ban "${CONFIG_FILE}"
@@ -141,7 +150,25 @@ if [[ "${ENABLE_TLS}" -eq 1 ]]; then
   elif [[ "${SELF_SIGNED}" -eq 1 ]]; then
     if [[ ! -f "${CERT_PATH}" || ! -f "${KEY_PATH}" ]]; then
       echo "==> generating self-signed TLS certificate"
-      "${PREFIX}/venv/bin/banhub" gen-cert --cert "${CERT_PATH}" --key "${KEY_PATH}" --cn banhub
+      SAN_ARGS=()
+      # Include the hub's real hostname(s) and IP(s) so peers can verify TLS.
+      if command -v hostname >/dev/null 2>&1; then
+        HOST_FQDN="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+        if [[ -n "${HOST_FQDN}" ]]; then
+          SAN_ARGS+=(--san "${HOST_FQDN}")
+        fi
+        HOST_SHORT="$(hostname -s 2>/dev/null || true)"
+        if [[ -n "${HOST_SHORT}" && "${HOST_SHORT}" != "${HOST_FQDN}" ]]; then
+          SAN_ARGS+=(--san "${HOST_SHORT}")
+        fi
+        for addr in $(hostname -I 2>/dev/null || true); do
+          SAN_ARGS+=(--san "${addr}")
+        done
+      fi
+      for san in "${SANS[@]+"${SANS[@]}"}"; do
+        SAN_ARGS+=(--san "${san}")
+      done
+      "${PREFIX}/venv/bin/banhub" gen-cert --cert "${CERT_PATH}" --key "${KEY_PATH}" --cn banhub "${SAN_ARGS[@]+"${SAN_ARGS[@]}"}"
     else
       echo "==> keeping existing TLS certificate"
     fi
@@ -153,7 +180,7 @@ fi
 
 echo "==> initializing database and admin token"
 if [[ ! -f "${CONFIG_DIR}/admin.token" ]]; then
-  "${PREFIX}/venv/bin/banhub" --config "${CONFIG_FILE}" init --admin-token-file "${CONFIG_DIR}/admin.token" --quiet
+  "${PREFIX}/venv/bin/banhub" --config "${CONFIG_FILE}" init --token-file "${CONFIG_DIR}/admin.token" --quiet
   chown root:fleet2ban "${CONFIG_DIR}/admin.token"
   chmod 0640 "${CONFIG_DIR}/admin.token"
   echo "    admin token written to ${CONFIG_DIR}/admin.token"
@@ -174,6 +201,9 @@ if [[ "${PREFIX}" != "/opt/fleet2ban" ]]; then
 fi
 if [[ "${CONFIG_DIR}" != "/etc/fleet2ban" ]]; then
   sed -i "s|/etc/fleet2ban|${CONFIG_DIR}|g" /etc/systemd/system/banhub.service
+fi
+if [[ "${DATA_DIR}" != "/var/lib/fleet2ban" || "${LOG_DIR}" != "/var/log/fleet2ban" ]]; then
+  sed -i "s|ReadWritePaths=/var/lib/fleet2ban /var/log/fleet2ban|ReadWritePaths=${DATA_DIR} ${LOG_DIR}|" /etc/systemd/system/banhub.service
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

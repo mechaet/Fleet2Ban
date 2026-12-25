@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -61,6 +62,9 @@ class HubClient:
     def health(self) -> dict[str, Any]:
         return self._request("GET", "/v1/health")
 
+    def stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/stats")
+
     def list_bans(self) -> list[dict[str, Any]]:
         payload = self._request("GET", "/v1/bans")
         if isinstance(payload, list):
@@ -70,8 +74,10 @@ class HubClient:
     def report_ban(self, body: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/bans", json=body)
 
-    def unban(self, ip: str) -> dict[str, Any]:
-        return self._request("DELETE", f"/v1/bans/{ip}")
+    def unban(self, ip: str, jail: str | None = None) -> dict[str, Any]:
+        path = f"/v1/bans/{quote(ip, safe=':.')}"
+        params = {"jail": jail} if jail else None
+        return self._request("DELETE", path, params=params)
 
     def heartbeat(self) -> dict[str, Any]:
         return self._request(

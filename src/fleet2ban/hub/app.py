@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from datetime import timedelta
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from fleet2ban import __version__
 from fleet2ban.common.config import HubConfig
@@ -56,6 +59,22 @@ class HubState:
         self.limiter = RateLimiter(config.rate_limit_posts, config.rate_limit_window_seconds)
 
 
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        super().__init__(app)
+        self.max_bytes = max_bytes
+
+    async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                if int(length) > self.max_bytes:
+                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "invalid Content-Length"})
+        return await call_next(request)
+
+
 def _bearer(authorization: str | None) -> str:
     if not authorization:
         raise HTTPException(status_code=401, detail="missing Authorization header")
@@ -65,9 +84,32 @@ def _bearer(authorization: str | None) -> str:
     return token.strip()
 
 
+def cap_ban_expiry(expires_at, max_ban_ttl: int, *, allow_unbounded: bool = False):
+    """Cap or bound a ban expiry. Peers cannot store infinite bans."""
+    now = utcnow()
+    if max_ban_ttl <= 0:
+        return expires_at
+    limit = now + timedelta(seconds=max_ban_ttl)
+    if expires_at is None:
+        return expires_at if allow_unbounded else limit
+    if expires_at > limit and not allow_unbounded:
+        return limit
+    return expires_at
+
+
 def create_app(config: HubConfig, db: Database) -> FastAPI:
     state = HubState(config, db)
-    app = FastAPI(title="Fleet2Ban banhub", version=__version__)
+    docs = "/docs" if config.enable_docs else None
+    redoc = "/redoc" if config.enable_docs else None
+    openapi = "/openapi.json" if config.enable_docs else None
+    app = FastAPI(
+        title="Fleet2Ban banhub",
+        version=__version__,
+        docs_url=docs,
+        redoc_url=redoc,
+        openapi_url=openapi,
+    )
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=config.max_request_bytes)
     app.state.hub = state
 
     def current_principal(authorization: str | None = Header(default=None)) -> TokenRecord:
@@ -100,27 +142,31 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
         age = (utcnow() - seen).total_seconds()
         return age <= state.config.peer_online_seconds
 
+    def _fleet_stats() -> dict[str, Any]:
+        peers = state.db.list_peers()
+        online = sum(1 for peer in peers if _peer_online(peer["last_seen"]))
+        return {
+            "status": "ok",
+            "version": __version__,
+            "active_bans": state.db.count_active_ips(),
+            "stored_bans": state.db.count_bans(),
+            "registered_peers": len(peers),
+            "online_peers": online,
+        }
+
     @app.exception_handler(ValidationError)
     async def _validation_handler(_request: Request, exc: ValidationError) -> JSONResponse:
         return JSONResponse(status_code=400, content={"detail": str(exc)})
 
     @app.get("/v1/health")
     def health() -> dict[str, Any]:
-        state.db.purge_expired()
-        bans = [
-            item
-            for item in state.db.aggregate_bans()
-            if not is_never_ban(item["ip"], state.networks)
-        ]
-        peers = state.db.list_peers()
-        online = sum(1 for peer in peers if _peer_online(peer["last_seen"]))
-        return {
-            "status": "ok",
-            "version": __version__,
-            "active_bans": len(bans),
-            "registered_peers": len(peers),
-            "online_peers": online,
-        }
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/v1/stats")
+    def stats(principal: TokenRecord = Depends(current_principal)) -> dict[str, Any]:
+        payload = _fleet_stats()
+        log_event(logger, "stats", actor=principal.name, active_bans=payload["active_bans"])
+        return payload
 
     @app.get("/v1/bans")
     def list_bans(principal: TokenRecord = Depends(current_principal)) -> dict[str, Any]:
@@ -146,6 +192,9 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        if body.reason is not None and len(body.reason) > state.config.max_reason_length:
+            raise HTTPException(status_code=400, detail="reason exceeds maximum length")
+
         if principal.role == "peer":
             if not principal.host_id:
                 raise HTTPException(status_code=403, detail="peer token is missing host_id")
@@ -165,10 +214,17 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
         except (TypeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"invalid timestamp: {exc}") from exc
 
+        allow_unbounded = principal.role == "admin"
+        expires_at = cap_ban_expiry(expires_at, state.config.max_ban_ttl, allow_unbounded=allow_unbounded)
+
         if is_expired(expires_at):
             raise HTTPException(status_code=400, detail="expires_at is already in the past")
 
         state.db.purge_expired()
+        is_update = state.db.ban_exists(ip, source_host, jail)
+        if not is_update and state.db.count_peer_bans(source_host) >= state.config.max_bans_per_peer:
+            raise HTTPException(status_code=429, detail="per-peer ban quota exceeded")
+
         row = state.db.upsert_ban(ip, source_host, jail, banned_at, expires_at, body.reason)
         evicted = state.db.enforce_cap(state.config.max_bans)
         state.db.touch_peer(source_host)
@@ -196,9 +252,17 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
         ip: str,
         global_unban: bool = Query(default=False, alias="global"),
         source_host: str | None = Query(default=None),
+        jail: str | None = Query(default=None),
         principal: TokenRecord = Depends(current_principal),
     ) -> dict[str, Any]:
         normalized = _validate_ip(ip)
+        jail_name = None
+        if jail:
+            try:
+                jail_name = validate_jail(jail, state.config.jail_regex, state.config.jail_allowlist)
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         if global_unban:
             if principal.role != "admin":
                 raise HTTPException(status_code=403, detail="global unban requires an admin token")
@@ -222,9 +286,22 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
                 raise HTTPException(status_code=403, detail="peer token is missing host_id")
             target_host = principal.host_id
 
-        removed = state.db.delete_source_ban(normalized, target_host)
-        log_event(logger, "source_unban", ip=normalized, source_host=target_host, removed=removed)
-        return {"ip": normalized, "global": False, "source_host": target_host, "removed": removed}
+        removed = state.db.delete_source_ban(normalized, target_host, jail_name)
+        log_event(
+            logger,
+            "source_unban",
+            ip=normalized,
+            source_host=target_host,
+            jail=jail_name,
+            removed=removed,
+        )
+        return {
+            "ip": normalized,
+            "global": False,
+            "source_host": target_host,
+            "jail": jail_name,
+            "removed": removed,
+        }
 
     @app.get("/v1/peers")
     def list_peers(principal: TokenRecord = Depends(current_principal)) -> dict[str, Any]:
@@ -242,11 +319,13 @@ def create_app(config: HubConfig, db: Database) -> FastAPI:
         if principal.role == "peer":
             if principal.host_id and host_id != principal.host_id:
                 raise HTTPException(status_code=403, detail="host_id must match the authenticated peer")
+        if body.version is not None and len(body.version) > state.config.max_version_length:
+            raise HTTPException(status_code=400, detail="version exceeds maximum length")
         metadata = None
         if body.metadata is not None:
-            import json
-
             metadata = json.dumps(body.metadata)
+            if len(metadata.encode("utf-8")) > state.config.max_metadata_bytes:
+                raise HTTPException(status_code=400, detail="metadata exceeds maximum size")
         record = state.db.upsert_peer(host_id, body.version, metadata)
         log_event(logger, "peer_heartbeat", host_id=host_id, actor=principal.name)
         return {**record, "online": True}

@@ -11,6 +11,7 @@ DATA_DIR="/var/lib/fleet2ban"
 LOG_DIR="/var/log/fleet2ban"
 HUB_URL=""
 TOKEN=""
+TOKEN_FILE=""
 HOST_ID=""
 MODE="action"
 CA_BUNDLE=""
@@ -22,11 +23,13 @@ REPO_ROOT=""
 
 usage() {
   cat <<'EOF'
-Usage: install-agent.sh --hub-url URL --token TOKEN --host-id ID [options]
+Usage: install-agent.sh --hub-url URL --host-id ID [options]
 
   --hub-url URL          banhub base URL (required), e.g. https://hub:8443
-  --token TOKEN          per-peer Bearer token (required)
+  --token-file PATH      read the peer token from a file (preferred)
+  --token TOKEN          peer token on the command line (discouraged; visible in ps)
   --host-id ID           unique peer identifier (required)
+                         Token may also come from FLEET2BAN_TOKEN, stdin, or a prompt.
   --mode action|poll     push mode (default: action)
   --prefix DIR           Install prefix (default: /opt/fleet2ban)
   --config-dir DIR       Config directory (default: /etc/fleet2ban)
@@ -44,7 +47,8 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hub-url) HUB_URL="$2"; shift 2 ;;
-    --token) TOKEN="$2"; shift 2 ;;
+    --token) TOKEN="$2"; echo "warning: --token is visible in process listings; prefer --token-file, FLEET2BAN_TOKEN, or stdin" >&2; shift 2 ;;
+    --token-file) TOKEN_FILE="$2"; shift 2 ;;
     --host-id) HOST_ID="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; shift 2 ;;
@@ -66,8 +70,24 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+if [[ -n "${TOKEN_FILE}" ]]; then
+  if [[ ! -f "${TOKEN_FILE}" ]]; then
+    echo "token file not found: ${TOKEN_FILE}" >&2
+    exit 1
+  fi
+  TOKEN="$(tr -d '\r\n' < "${TOKEN_FILE}")"
+elif [[ -z "${TOKEN}" && -n "${FLEET2BAN_TOKEN:-}" ]]; then
+  TOKEN="${FLEET2BAN_TOKEN}"
+elif [[ -z "${TOKEN}" && ! -t 0 ]]; then
+  TOKEN="$(tr -d '\r\n' | head -n 1)"
+elif [[ -z "${TOKEN}" && -t 0 ]]; then
+  echo -n "Peer token: " >&2
+  read -r -s TOKEN
+  echo >&2
+fi
+
 if [[ -z "${HUB_URL}" || -z "${TOKEN}" || -z "${HOST_ID}" ]]; then
-  echo "--hub-url, --token, and --host-id are required" >&2
+  echo "--hub-url, --host-id, and a peer token (--token-file, FLEET2BAN_TOKEN, stdin, or prompt) are required" >&2
   usage
   exit 2
 fi
@@ -150,6 +170,9 @@ if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "heartbeat_interval_seconds: 30"
     echo "expire_interval_seconds: 5"
     echo "state_file: ${DATA_DIR}/banprop-state.json"
+    echo "retry_queue_file: ${DATA_DIR}/banprop-state-retry.json"
+    echo "hub_resolve_interval_seconds: 60"
+    echo "retry_interval_seconds: 5"
     echo "fail2ban_client: fail2ban-client"
     echo "default_bantime: 600"
     echo "request_timeout_seconds: 10"
@@ -172,7 +195,11 @@ if [[ -d /etc/fail2ban ]]; then
     if [[ "${PREFIX}" != "/opt/fleet2ban" ]]; then
       sed -i "s|/opt/fleet2ban|${PREFIX}|g" "${ACTION_DST}"
     fi
-    echo "    attach action = %(action_)s banhub to the jails you want propagated"
+    if [[ "${CONFIG_DIR}" != "/etc/fleet2ban" ]]; then
+      sed -i "s|/etc/fleet2ban|${CONFIG_DIR}|g" "${ACTION_DST}"
+    fi
+    echo "    attach: action = %(action_)s"
+    echo "            banhub[name=%(__name__)s]"
     echo "    do NOT attach banhub to the fleet2ban jail"
   else
     echo "==> poll mode: skipping banhub.conf action install"
@@ -193,6 +220,9 @@ if [[ "${PREFIX}" != "/opt/fleet2ban" ]]; then
 fi
 if [[ "${CONFIG_DIR}" != "/etc/fleet2ban" ]]; then
   sed -i "s|/etc/fleet2ban|${CONFIG_DIR}|g" /etc/systemd/system/banprop.service
+fi
+if [[ "${DATA_DIR}" != "/var/lib/fleet2ban" || "${LOG_DIR}" != "/var/log/fleet2ban" ]]; then
+  sed -i "s|ReadWritePaths=/var/lib/fleet2ban /var/log/fleet2ban /run/fail2ban|ReadWritePaths=${DATA_DIR} ${LOG_DIR} /run/fail2ban|" /etc/systemd/system/banprop.service
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
