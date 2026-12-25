@@ -34,7 +34,6 @@ class AgentState:
         self.applied_remote: dict[str, dict[str, Any]] = {}
         self.local_seen: dict[str, list[str]] = {}
         self.last_sync: str | None = None
-        self.hub_ips: list[str] = []
 
     def load(self) -> None:
         if not self.path.exists():
@@ -44,7 +43,6 @@ class AgentState:
         self.applied_remote = dict(data.get("applied_remote") or {})
         self.local_seen = {key: list(value) for key, value in (data.get("local_seen") or {}).items()}
         self.last_sync = data.get("last_sync")
-        self.hub_ips = [str(ip) for ip in (data.get("hub_ips") or [])]
 
     def save(self) -> None:
         atomic_write_json(
@@ -53,9 +51,27 @@ class AgentState:
                 "applied_remote": self.applied_remote,
                 "local_seen": self.local_seen,
                 "last_sync": self.last_sync,
-                "hub_ips": self.hub_ips,
             },
         )
+
+
+class HubIpStore:
+    """Persist last-known hub IPs separately from daemon state."""
+
+    def __init__(self, path: str) -> None:
+        self.path = Path(path)
+
+    def load(self) -> list[str]:
+        if not self.path.exists():
+            return []
+        with self.path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, list):
+            return [str(ip) for ip in data]
+        return [str(ip) for ip in (data.get("hub_ips") or [])]
+
+    def save(self, ips: list[str]) -> None:
+        atomic_write_json(self.path, {"hub_ips": list(ips)})
 
 
 class RetryQueue:
@@ -103,8 +119,13 @@ class RetryQueue:
         queued.setdefault("id", str(uuid.uuid4()))
         with self.locked():
             self._load_unlocked()
-            pair = self._pair(queued)
-            self.items = [existing for existing in self.items if self._pair(existing) != pair]
+            ip = queued.get("ip")
+            jail = queued.get("jail")
+            self.items = [
+                existing
+                for existing in self.items
+                if not (existing.get("ip") == ip and (jail is None or existing.get("jail") == jail))
+            ]
             self.items.append(queued)
             self._save_unlocked()
         return queued

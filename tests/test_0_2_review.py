@@ -140,9 +140,9 @@ def test_dns_failure_keeps_and_persists_hub_ips(tmp_path: Path, monkeypatch: pyt
     agent = BanPropAgent(config, hub=stub, fail2ban=fake, state=AgentState(config.state_file))
     assert agent._hub_ips == ["203.0.113.10"]
     assert agent._protected("203.0.113.10")
-    reloaded = AgentState(config.state_file)
-    reloaded.load()
-    assert reloaded.hub_ips == ["203.0.113.10"]
+    from fleet2ban.agent.state import HubIpStore
+
+    assert HubIpStore(config.hub_ips_file).load() == ["203.0.113.10"]
 
     monkeypatch.setattr("fleet2ban.agent.daemon.resolve_hub_addresses", lambda _url: [])
     agent.refresh_hub_never_ban(force=True)

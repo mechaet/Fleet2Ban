@@ -7,11 +7,12 @@ import signal
 import threading
 import time
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from fleet2ban.agent.client import HubClient, HubError
 from fleet2ban.agent.fail2ban import Fail2banClient, SubprocessFail2ban
-from fleet2ban.agent.state import AgentState, RetryQueue
+from fleet2ban.agent.state import AgentState, HubIpStore, RetryQueue
 from fleet2ban.common.config import AgentConfig
 from fleet2ban.common.logging import log_event
 from fleet2ban.common.netutil import (
@@ -68,15 +69,16 @@ class BanPropAgent:
         self.fail2ban = fail2ban or SubprocessFail2ban(config.fail2ban_client)
         self.state = state or AgentState(config.state_file)
         self.retry_queue = retry_queue or RetryQueue(config.retry_queue_file or config.state_file + ".retry")
+        self.hub_ip_store = HubIpStore(config.hub_ips_file or str(Path(config.state_file).with_name("hub_ips.json")))
         self._hub_ips: list[str] = []
         self._last_resolve = 0.0
         self.networks = parse_networks(config.never_ban)
         self._stop = threading.Event()
         self._lock = threading.RLock()
         self.hub_available = True
-        self.state.load()
-        if self.state.hub_ips:
-            self._hub_ips = list(self.state.hub_ips)
+        cached = self.hub_ip_store.load()
+        if cached:
+            self._hub_ips = list(cached)
             self.networks = parse_networks(merge_never_ban(self.config.never_ban, self._hub_ips))
         self.refresh_hub_never_ban(force=True)
 
@@ -87,9 +89,8 @@ class BanPropAgent:
         resolved = resolve_hub_addresses(self.config.hub_url) or list(self._hub_ips)
         if resolved:
             self._hub_ips = list(resolved)
-            self.state.hub_ips = list(resolved)
             try:
-                self.state.save()
+                self.hub_ip_store.save(self._hub_ips)
             except Exception as exc:  # noqa: BLE001
                 log_event(logger, "hub_ips_persist_failed", level=logging.WARNING, error=str(exc))
         self._last_resolve = now
@@ -101,8 +102,9 @@ class BanPropAgent:
 
     def start(self) -> None:
         self.state.load()
-        if self.state.hub_ips and not self._hub_ips:
-            self._hub_ips = list(self.state.hub_ips)
+        cached = self.hub_ip_store.load()
+        if cached and not self._hub_ips:
+            self._hub_ips = list(cached)
         self.retry_queue.load()
         try:
             self.hub.heartbeat()
@@ -162,7 +164,18 @@ class BanPropAgent:
         if exc.status_code in {400, 403, 404, 422}:
             return True
         detail = str(exc).lower()
-        return "quota" in detail or "validation" in detail or "never_ban" in detail
+        if "quota" in detail:
+            return False
+        return "validation" in detail or "never_ban" in detail
+
+    @staticmethod
+    def _connection_hub_error(exc: Exception) -> bool:
+        if not isinstance(exc, HubError):
+            return False
+        if exc.status_code is None:
+            return True
+        detail = str(exc).lower()
+        return "hub request failed" in detail or "timed out" in detail or "timeout" in detail
 
     def _retry_due(self, item: dict[str, Any]) -> bool:
         nxt = parse_timestamp(item.get("next_retry_at"))
@@ -230,6 +243,9 @@ class BanPropAgent:
                     "next_retry_at": to_iso(utcnow() + timedelta(seconds=delay)),
                 }
                 log_event(logger, "retry_failed", level=logging.WARNING, item=item, error=str(exc), attempts=attempts)
+                if self._connection_hub_error(exc):
+                    log_event(logger, "retry_drain_aborted", level=logging.WARNING, error=str(exc))
+                    break
         self.retry_queue.remove_ids(done_ids)
         self.retry_queue.update_ids(updates)
         if drained or done_ids:
@@ -537,8 +553,14 @@ class BanPropAgent:
                     self.push(ip, jail, str(self.config.default_bantime))
                     seen.add(ip)
                 except Exception as exc:  # noqa: BLE001
-                    # Leave unseen so the next poll retries the hub push.
-                    log_event(logger, "poll_push_failed", level=logging.WARNING, ip=ip, jail=jail, error=str(exc))
+                    queued = any(
+                        item.get("ip") == ip and item.get("jail") == jail and item.get("op") == "push"
+                        for item in self.retry_queue.snapshot()
+                    )
+                    if queued:
+                        # Retry queue owns delivery; mark seen so later polls do not refresh expiry.
+                        seen.add(ip)
+                    log_event(logger, "poll_push_failed", level=logging.WARNING, ip=ip, jail=jail, queued=queued, error=str(exc))
             for ip in sorted(previous - current):
                 try:
                     self.unban_local(ip, jail)

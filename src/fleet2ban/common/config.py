@@ -98,6 +98,7 @@ class AgentConfig:
     retry_max_backoff_seconds: float = 300.0
     state_file: str = "/var/lib/fleet2ban/banprop-state.json"
     retry_queue_file: str | None = None
+    hub_ips_file: str | None = None
     fail2ban_client: str = "fail2ban-client"
     default_bantime: int = 600
     request_timeout_seconds: float = 10.0
@@ -119,6 +120,8 @@ class AgentConfig:
         if not self.retry_queue_file:
             state = Path(self.state_file)
             self.retry_queue_file = str(state.with_name(state.stem + "-retry.json"))
+        if not self.hub_ips_file:
+            self.hub_ips_file = str(Path(self.state_file).with_name("hub_ips.json"))
 
 
 def load_hub_config(path: str | Path | None = None, overrides: dict[str, Any] | None = None) -> HubConfig:
