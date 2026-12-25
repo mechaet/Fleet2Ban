@@ -1,0 +1,48 @@
+# Fleet2Ban agent (banprop) configuration.
+# Copy to /etc/fleet2ban/banprop.yaml on every peer.
+
+hub_url: https://banhub.example.internal:8443
+token: REPLACE_WITH_PEER_TOKEN
+host_id: web-1
+
+# action: fail2ban action.d invokes `banprop push` / `banprop unban`
+# poll:   periodically inspect `fail2ban-client status <jail>`
+mode: action
+
+# Dedicated local jail used only for propagated remote bans.
+# Must NOT include the banhub action (loop safety) and should use bantime = -1.
+propagate_jail: fleet2ban
+
+# Jails inspected in poll mode. Empty means every jail except propagate_jail.
+local_jails:
+  - sshd
+  - nginx-auth
+
+# Local hard allowlist. Enforced on both push and pull/apply so a bad hub
+# rule cannot lock out loopback, management, Tailscale, peer, or admin IPs.
+never_ban:
+  - 127.0.0.0/8
+  - ::1/128
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10
+  - fc00::/7
+
+# TLS verification is on by default. For a hub self-signed cert, either set
+# ca_bundle to the hub cert/CA or (lab only) tls_insecure: true.
+tls_insecure: false
+ca_bundle: /etc/fleet2ban/tls/hub-ca.pem
+
+pull_interval_seconds: 10
+poll_interval_seconds: 15
+heartbeat_interval_seconds: 30
+expire_interval_seconds: 5
+
+state_file: /var/lib/fleet2ban/banprop-state.json
+fail2ban_client: fail2ban-client
+
+# Used when fail2ban does not pass a bantime (poll mode default).
+default_bantime: 600
+request_timeout_seconds: 10
+log_level: INFO

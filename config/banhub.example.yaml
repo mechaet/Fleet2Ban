@@ -1,0 +1,45 @@
+# Fleet2Ban orchestrator (banhub) configuration.
+# Copy to /etc/fleet2ban/banhub.yaml and adjust for the hub host.
+
+listen_host: 0.0.0.0
+listen_port: 8443
+
+# SQLite database path. Parent directory must be writable by the banhub user.
+database: /var/lib/fleet2ban/banhub.sqlite
+
+# TLS certificate and key. Compatible with files issued by an external cert
+# manager (Let's Encrypt, step-ca, internal PKI). Leave unset to listen HTTP
+# (not recommended outside a trusted lab network).
+tls_cert: /etc/fleet2ban/tls/cert.pem
+tls_key: /etc/fleet2ban/tls/key.pem
+
+# Admin token is written here by `banhub init` (mode 0600).
+admin_token_file: /etc/fleet2ban/admin.token
+
+# Hard allowlist: these addresses are never stored, returned, or banned.
+# Loopback is always included. Add RFC1918, Tailscale, peer, and admin ranges.
+never_ban:
+  - 127.0.0.0/8
+  - ::1/128
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+  - 100.64.0.0/10   # Tailscale / CGNAT
+  - fc00::/7
+
+# Jail names must match this regex. Optional allowlist further restricts names.
+jail_regex: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+jail_allowlist: []
+
+# Cap on stored (ip, source_host) rows. Oldest / earliest-expiring rows are
+# evicted when the cap is exceeded.
+max_bans: 100000
+
+# Per-peer POST /v1/bans rate limit (sliding window).
+rate_limit_posts: 60
+rate_limit_window_seconds: 60
+
+# A peer is considered online if it was seen within this many seconds.
+peer_online_seconds: 90
+
+log_level: INFO
