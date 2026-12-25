@@ -1,0 +1,45 @@
+[Unit]
+Description=Fleet2Ban orchestrator (banhub)
+Documentation=https://github.com/mechaet/Fleet2Ban
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleet2ban
+Group=fleet2ban
+ExecStart=/opt/fleet2ban/venv/bin/banhub --config /etc/fleet2ban/banhub.yaml run
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/fleet2ban /var/log/fleet2ban
+ReadOnlyPaths=/etc/fleet2ban
+UMask=0077
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=banhub
+
+[Install]
+WantedBy=multi-user.target

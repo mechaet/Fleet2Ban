@@ -1,0 +1,42 @@
+# Example fleet inventory for Fleet2Ban rollout (Ansible-style).
+# Tag hosts with roles so the hub is installed once and agents everywhere else.
+
+all:
+  vars:
+    fleet2ban_hub_url: https://banhub.example.internal:8443
+    fleet2ban_never_ban:
+      - 127.0.0.0/8
+      - ::1/128
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+    fleet2ban_tls_mode: selfsigned   # or managed
+  children:
+    banhub:
+      hosts:
+        banhub.example.internal:
+          ansible_host: 10.0.0.10
+          fleet2ban_role: banhub
+          tags: [banhub, hub, tls]
+    banprop:
+      hosts:
+        web-1.example.internal:
+          ansible_host: 10.0.0.21
+          fleet2ban_role: banprop
+          fleet2ban_host_id: web-1
+          fleet2ban_mode: action
+          tags: [banprop, peer, web]
+        web-2.example.internal:
+          ansible_host: 10.0.0.22
+          fleet2ban_role: banprop
+          fleet2ban_host_id: web-2
+          fleet2ban_mode: action
+          tags: [banprop, peer, web]
+        db-1.example.internal:
+          ansible_host: 10.0.0.31
+          fleet2ban_role: banprop
+          fleet2ban_host_id: db-1
+          fleet2ban_mode: poll
+          fleet2ban_local_jails: [sshd]
+          tags: [banprop, peer, db]
