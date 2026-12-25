@@ -74,23 +74,35 @@ class BanPropAgent:
         self._stop = threading.Event()
         self._lock = threading.RLock()
         self.hub_available = True
+        self.state.load()
+        if self.state.hub_ips:
+            self._hub_ips = list(self.state.hub_ips)
+            self.networks = parse_networks(merge_never_ban(self.config.never_ban, self._hub_ips))
         self.refresh_hub_never_ban(force=True)
 
     def refresh_hub_never_ban(self, force: bool = False) -> list[str]:
         now = time.monotonic()
         if not force and (now - self._last_resolve) < float(self.config.hub_resolve_interval_seconds):
             return list(self._hub_ips)
-        resolved = resolve_hub_addresses(self.config.hub_url)
-        self._hub_ips = resolved
-        self._last_resolve = now
-        merged = merge_never_ban(self.config.never_ban, resolved)
-        self.networks = parse_networks(merged)
+        resolved = resolve_hub_addresses(self.config.hub_url) or list(self._hub_ips)
         if resolved:
-            log_event(logger, "hub_never_ban", hub_ips=resolved)
-        return resolved
+            self._hub_ips = list(resolved)
+            self.state.hub_ips = list(resolved)
+            try:
+                self.state.save()
+            except Exception as exc:  # noqa: BLE001
+                log_event(logger, "hub_ips_persist_failed", level=logging.WARNING, error=str(exc))
+        self._last_resolve = now
+        merged = merge_never_ban(self.config.never_ban, self._hub_ips)
+        self.networks = parse_networks(merged)
+        if self._hub_ips:
+            log_event(logger, "hub_never_ban", hub_ips=self._hub_ips)
+        return list(self._hub_ips)
 
     def start(self) -> None:
         self.state.load()
+        if self.state.hub_ips and not self._hub_ips:
+            self._hub_ips = list(self.state.hub_ips)
         self.retry_queue.load()
         try:
             self.hub.heartbeat()
@@ -112,52 +124,144 @@ class BanPropAgent:
     def _protected(self, ip: str) -> bool:
         return is_never_ban(ip, self.networks)
 
-    def _enqueue(self, op: str, ip: str, jail: str | None, bantime_or_expires: str | None = None, reason: str | None = None) -> None:
-        self.retry_queue.load()
+    def _drop_queued(self, ip: str, jail: str | None) -> None:
+        removed = self.retry_queue.drop_pair(ip, jail)
+        if removed:
+            log_event(logger, "retry_superseded", ip=ip, jail=jail, removed=removed)
+
+    def _enqueue(
+        self,
+        op: str,
+        ip: str,
+        jail: str | None,
+        bantime_or_expires: str | None = None,
+        reason: str | None = None,
+        expires_at: str | None = None,
+    ) -> None:
+        if op == "push" and expires_at is None:
+            expires_at = parse_bantime_or_expires(bantime_or_expires, self.config.default_bantime)
         self.retry_queue.enqueue(
             {
                 "op": op,
                 "ip": ip,
                 "jail": jail,
                 "bantime_or_expires": bantime_or_expires,
+                "expires_at": expires_at,
                 "reason": reason,
                 "queued_at": to_iso(utcnow()),
+                "attempts": 0,
+                "next_retry_at": to_iso(utcnow()),
             }
         )
-        log_event(logger, "retry_enqueued", op=op, ip=ip, jail=jail)
+        log_event(logger, "retry_enqueued", op=op, ip=ip, jail=jail, expires_at=expires_at)
+
+    @staticmethod
+    def _permanent_hub_error(exc: Exception) -> bool:
+        if not isinstance(exc, HubError):
+            return False
+        if exc.status_code in {400, 403, 404, 422}:
+            return True
+        detail = str(exc).lower()
+        return "quota" in detail or "validation" in detail or "never_ban" in detail
+
+    def _retry_due(self, item: dict[str, Any]) -> bool:
+        nxt = parse_timestamp(item.get("next_retry_at"))
+        return nxt is None or nxt <= utcnow()
 
     def drain_retry_queue(self) -> int:
-        self.retry_queue.load()
-        remaining: list[dict[str, Any]] = []
+        snapshot = self.retry_queue.snapshot()
+        batch_limit = max(1, int(self.config.retry_drain_batch))
+        due = [item for item in snapshot if self._retry_due(item)]
+        batch = due[:batch_limit]
+        done_ids: set[str] = set()
+        updates: dict[str, dict[str, Any]] = {}
         drained = 0
-        for item in list(self.retry_queue.items):
+        for item in batch:
+            entry_id = str(item.get("id") or "")
+            if not entry_id or not self.retry_queue.contains_id(entry_id):
+                continue
             try:
                 if item.get("op") == "push":
-                    self._push_now(item["ip"], item.get("jail") or "sshd", item.get("bantime_or_expires"), item.get("reason"))
+                    expires = parse_timestamp(item.get("expires_at"))
+                    if expires is None and item.get("bantime_or_expires") is not None:
+                        # Legacy queued relative durations: freeze them only if still missing.
+                        frozen = parse_bantime_or_expires(str(item.get("bantime_or_expires")), self.config.default_bantime)
+                        expires = parse_timestamp(frozen)
+                    if is_expired(expires):
+                        log_event(logger, "retry_dropped_expired", ip=item.get("ip"), jail=item.get("jail"), entry_id=entry_id)
+                        done_ids.add(entry_id)
+                        continue
+                    replay_expiry = item.get("expires_at")
+                    if replay_expiry is None:
+                        raw = item.get("bantime_or_expires")
+                        replay_expiry = "-1" if raw in {None, "", "-1", "inf", "infinite", "never"} else raw
+                    self._push_now(
+                        item["ip"],
+                        item.get("jail") or "sshd",
+                        replay_expiry,
+                        item.get("reason"),
+                        drop_queue=False,
+                    )
                 elif item.get("op") == "unban":
-                    self._unban_now(item["ip"], item.get("jail"))
+                    self._unban_now(item["ip"], item.get("jail"), drop_queue=False)
                 else:
-                    remaining.append(item)
+                    done_ids.add(entry_id)
                     continue
+                done_ids.add(entry_id)
                 drained += 1
             except Exception as exc:  # noqa: BLE001
-                remaining.append(item)
-                log_event(logger, "retry_failed", level=logging.WARNING, item=item, error=str(exc))
-        self.retry_queue.replace(remaining)
-        if drained:
-            log_event(logger, "retry_drained", drained=drained, remaining=len(remaining))
+                if self._permanent_hub_error(exc):
+                    log_event(
+                        logger,
+                        "retry_dropped_permanent",
+                        level=logging.WARNING,
+                        item=item,
+                        error=str(exc),
+                    )
+                    done_ids.add(entry_id)
+                    continue
+                attempts = int(item.get("attempts") or 0) + 1
+                delay = min(
+                    float(self.config.retry_max_backoff_seconds),
+                    float(self.config.retry_backoff_seconds) * (2 ** max(0, attempts - 1)),
+                )
+                updates[entry_id] = {
+                    "attempts": attempts,
+                    "next_retry_at": to_iso(utcnow() + timedelta(seconds=delay)),
+                }
+                log_event(logger, "retry_failed", level=logging.WARNING, item=item, error=str(exc), attempts=attempts)
+        self.retry_queue.remove_ids(done_ids)
+        self.retry_queue.update_ids(updates)
+        if drained or done_ids:
+            remaining = len(self.retry_queue.snapshot())
+            log_event(logger, "retry_drained", drained=drained, remaining=remaining)
         return drained
 
-    def _push_now(self, ip: str, jail: str, bantime_or_expires: str | None, reason: str | None) -> dict[str, Any] | None:
+    def _push_now(
+        self,
+        ip: str,
+        jail: str,
+        bantime_or_expires: str | None,
+        reason: str | None,
+        drop_queue: bool = True,
+    ) -> dict[str, Any] | None:
         normalized = normalize_ip(ip)
         jail_name = validate_jail(jail)
         if self._protected(normalized):
             log_event(logger, "push_skipped_never_ban", ip=normalized, jail=jail_name, host_id=self.config.host_id)
+            if drop_queue:
+                self._drop_queued(normalized, jail_name)
             return None
         if jail_name == self.config.propagate_jail:
             log_event(logger, "push_skipped_propagate_jail", ip=normalized, jail=jail_name)
             return None
         expires_at = parse_bantime_or_expires(bantime_or_expires, self.config.default_bantime)
+        # Absolute timestamps must be preserved on replay.
+        parsed = parse_timestamp(bantime_or_expires) if bantime_or_expires else None
+        if parsed is not None and str(bantime_or_expires).strip() not in {"-1"}:
+            text = str(bantime_or_expires).strip()
+            if "T" in text or text.endswith("Z"):
+                expires_at = to_iso(parsed)
         body = {
             "ip": normalized,
             "jail": jail_name,
@@ -167,6 +271,8 @@ class BanPropAgent:
             "reason": reason or f"fail2ban jail {jail_name}",
         }
         result = self.hub.report_ban(body)
+        if drop_queue:
+            self._drop_queued(normalized, jail_name)
         log_event(
             logger,
             "push",
@@ -185,13 +291,17 @@ class BanPropAgent:
             log_event(logger, "push_rejected", level=logging.WARNING, ip=ip, jail=jail, error=str(exc))
             raise
         self.refresh_hub_never_ban()
+        expires_at = parse_bantime_or_expires(bantime_or_expires, self.config.default_bantime)
         try:
-            return self._push_now(normalized, jail_name, bantime_or_expires, reason)
-        except HubError:
-            self._enqueue("push", normalized, jail_name, bantime_or_expires, reason)
+            return self._push_now(normalized, jail_name, expires_at if expires_at is not None else bantime_or_expires, reason)
+        except HubError as exc:
+            if self._permanent_hub_error(exc):
+                log_event(logger, "push_rejected_permanent", level=logging.WARNING, ip=normalized, jail=jail_name, error=str(exc))
+                raise
+            self._enqueue("push", normalized, jail_name, bantime_or_expires, reason, expires_at=expires_at)
             raise
 
-    def _unban_now(self, ip: str, jail: str | None) -> dict[str, Any] | None:
+    def _unban_now(self, ip: str, jail: str | None, drop_queue: bool = True) -> dict[str, Any] | None:
         normalized = normalize_ip(ip)
         jail_name = validate_jail(jail) if jail else None
         if jail_name == self.config.propagate_jail:
@@ -201,6 +311,8 @@ class BanPropAgent:
             log_event(logger, "unban_skipped_never_ban", ip=normalized, jail=jail)
             return None
         result = self.hub.unban(normalized, jail_name)
+        if drop_queue:
+            self._drop_queued(normalized, jail_name)
         log_event(logger, "unban", ip=normalized, jail=jail_name, source_host=self.config.host_id)
         return result
 
@@ -215,7 +327,10 @@ class BanPropAgent:
         self.refresh_hub_never_ban()
         try:
             return self._unban_now(normalized, jail)
-        except HubError:
+        except HubError as exc:
+            if self._permanent_hub_error(exc):
+                log_event(logger, "unban_rejected_permanent", level=logging.WARNING, ip=normalized, jail=jail, error=str(exc))
+                raise
             self._enqueue("unban", normalized, jail)
             raise
 

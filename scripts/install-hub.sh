@@ -209,8 +209,9 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
   if [[ "${START_SERVICE}" -eq 1 ]]; then
-    systemctl enable --now banhub.service
-    echo "==> banhub.service enabled and started"
+    systemctl enable banhub.service
+    systemctl restart banhub.service
+    echo "==> banhub.service enabled and restarted"
   else
     echo "==> skipped service start (--no-start)"
   fi

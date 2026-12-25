@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fleet2ban"
-version = "0.2.0a0"
+version = "0.2.1a0"
 description = "Distributed Fail2Ban ban propagation: banhub orchestrator and banprop agents"
 readme = "README.md"
 requires-python = ">=3.10"

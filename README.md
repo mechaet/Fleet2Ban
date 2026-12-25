@@ -151,7 +151,7 @@ Do **not** attach `banhub` to the `fleet2ban` jail. That jail is installed autom
 
 `action.d/banhub.conf` sets:
 
-- `norestored = 1` — bans restored from the Fail2Ban database after a restart are **not** pushed to the hub again with a fresh duration.
+- `norestored = 1` — bans restored from the Fail2Ban database after a restart are **not** pushed to the hub again with a fresh duration. The same flag can also skip `actionunban` for those restored tickets, so a manual Fail2Ban unban of a ban that existed *before* the restart may not notify the hub. In that case run `banprop unban <ip> <jail>` or an admin global unban (`DELETE /v1/bans/{ip}?global=true`). Verify this sequence on a real host after upgrading.
 - `actionflush = true` — stopping or flushing a jail runs a no-op instead of `actionunban` for every active ticket, so a Fail2Ban restart does not withdraw the fleet-wide ban set. Local source-jail firewall rules are still managed by Fail2Ban; `banprop` keeps applying the last-known remote set and re-syncs when the hub is reachable.
 
 `--mode poll` skips the action file. The agent then polls `fail2ban-client status` for `local_jails` (or every jail except `fleet2ban`).
@@ -180,7 +180,8 @@ sudo /opt/fleet2ban/venv/bin/banhub gen-cert \
   --cert /etc/fleet2ban/tls/cert.pem --key /etc/fleet2ban/tls/key.pem
 sudo /opt/fleet2ban/venv/bin/banhub --config /etc/fleet2ban/banhub.yaml init
 sudo cp deploy/systemd/banhub.service /etc/systemd/system/
-sudo systemctl enable --now banhub
+sudo systemctl enable banhub
+sudo systemctl restart banhub
 ```
 
 On each peer:
@@ -194,8 +195,26 @@ sudo cp deploy/fail2ban/action.d/banhub.conf /etc/fail2ban/action.d/
 sudo touch /var/log/fleet2ban/propagate.log
 sudo fail2ban-client reload
 sudo cp deploy/systemd/banprop.service /etc/systemd/system/
-sudo systemctl enable --now banprop
+sudo systemctl enable banprop
+sudo systemctl restart banprop
 ```
+
+## Upgrading
+
+Re-run the installers (or pull the new package and configs) and restart both daemons. `systemctl enable --now` does **not** restart an already-running unit, so upgrades must `restart`:
+
+```bash
+sudo systemctl restart banhub
+sudo systemctl restart banprop
+sudo fail2ban-client reload
+```
+
+Upgrade checklist:
+
+1. Restart `banhub` and `banprop` so the new binaries and configs are loaded.
+2. If the hub still uses an old self-signed certificate without the real hostname/IP SANs, regenerate it (`banhub gen-cert --san <hostname> --san <ip>`) and copy the new cert to peers as `ca_bundle`.
+3. Change any bare `banhub` jail entries to `banhub[name=%(__name__)s]` so the hub records the real jail name.
+4. On a live test host, ban a documentation address such as `203.0.113.10` in a source jail and confirm the firewall rule appears (`fail2ban-client status fleet2ban` on a second peer, plus `nft list ruleset` / `iptables -L`). Then generate real traffic from a second safe host and confirm it is blocked. Use a documentation prefix, never a production client IP.
 
 ## Peer tokens: provision and revoke
 

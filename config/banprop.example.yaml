@@ -43,6 +43,9 @@ state_file: /var/lib/fleet2ban/banprop-state.json
 retry_queue_file: /var/lib/fleet2ban/banprop-state-retry.json
 hub_resolve_interval_seconds: 60
 retry_interval_seconds: 5
+retry_drain_batch: 16
+retry_backoff_seconds: 5
+retry_max_backoff_seconds: 300
 fail2ban_client: fail2ban-client
 
 # Used when fail2ban does not pass a bantime (poll mode default).

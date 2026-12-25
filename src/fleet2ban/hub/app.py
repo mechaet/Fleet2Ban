@@ -10,7 +10,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from fleet2ban import __version__
 from fleet2ban.common.config import HubConfig
@@ -59,20 +59,69 @@ class HubState:
         self.limiter = RateLimiter(config.rate_limit_posts, config.rate_limit_window_seconds)
 
 
-class BodySizeLimitMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app: Any, max_bytes: int) -> None:
-        super().__init__(app)
+async def _send_json(send: Send, status: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+class BodySizeLimitMiddleware:
+    """Reject oversized bodies using Content-Length and streamed byte counts."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
         self.max_bytes = max_bytes
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[no-untyped-def]
-        length = request.headers.get("content-length")
-        if length is not None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers") or []}
+        raw_length = headers.get(b"content-length")
+        if raw_length is not None:
             try:
-                if int(length) > self.max_bytes:
-                    return JSONResponse(status_code=413, content={"detail": "request body too large"})
+                if int(raw_length.decode("latin1")) > self.max_bytes:
+                    await _send_json(send, 413, "request body too large")
+                    return
             except ValueError:
-                return JSONResponse(status_code=400, content={"detail": "invalid Content-Length"})
-        return await call_next(request)
+                await _send_json(send, 400, "invalid Content-Length")
+                return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            chunk = message.get("body", b"") or b""
+            if len(body) + len(chunk) > self.max_bytes:
+                await _send_json(send, 413, "request body too large")
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        replayed = False
+
+        async def replay_receive() -> dict[str, Any]:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
 
 
 def _bearer(authorization: str | None) -> str:
