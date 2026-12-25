@@ -93,6 +93,9 @@ class AgentConfig:
     expire_interval_seconds: float = 5.0
     hub_resolve_interval_seconds: float = 60.0
     retry_interval_seconds: float = 5.0
+    retry_drain_batch: int = 16
+    retry_backoff_seconds: float = 5.0
+    retry_max_backoff_seconds: float = 300.0
     state_file: str = "/var/lib/fleet2ban/banprop-state.json"
     retry_queue_file: str | None = None
     fail2ban_client: str = "fail2ban-client"
@@ -107,6 +110,9 @@ class AgentConfig:
             raise ValueError("mode must be 'action' or 'poll'")
         self.hub_url = str(self.hub_url).rstrip("/")
         self.default_bantime = int(self.default_bantime)
+        self.retry_drain_batch = int(self.retry_drain_batch)
+        self.retry_backoff_seconds = float(self.retry_backoff_seconds)
+        self.retry_max_backoff_seconds = float(self.retry_max_backoff_seconds)
         self.tls_insecure = bool(self.tls_insecure)
         if self.ca_bundle in {"", "null", "None"}:
             self.ca_bundle = None

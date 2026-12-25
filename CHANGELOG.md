@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.1-alpha
+
+Follow-up fixes from the 0.2.0-alpha review.
+
+- Successful push or unban now drops older queued operations for the same `(ip, jail)`, so a replayed push cannot re-ban an address after it was unbanned.
+- Relative ban durations are frozen to an absolute UTC `expires_at` when a push is queued. Expired queued pushes are dropped before replay.
+- Retry-queue read-modify-write uses `fcntl.flock`. Each entry has a unique ID; drain re-reads the queue after delivery and removes only the IDs that were sent or permanently dropped.
+- Hub IP protection survives DNS failure: empty lookups keep the last known addresses, which are persisted and reloaded on startup.
+- Permanent hub rejections (`400`/`403`/`404`/`422` and explicit quota/validation failures) are dropped with a warning. Drain is bounded per tick with retry/backoff metadata.
+- Documented that `norestored = 1` may skip `actionunban` for restored tickets after a Fail2Ban restart; use `banprop unban` or an admin global unban.
+- Request body limits are enforced while streaming chunks, including requests without `Content-Length`.
+- Installers `enable` and `restart` services on upgrade. README adds an Upgrading section with cert SAN, jail action name, and live firewall verification steps.
+
 ## 0.2.0-alpha
 
 Security and reliability release addressing the 0.1.0-alpha code review.

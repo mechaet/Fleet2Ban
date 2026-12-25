@@ -228,8 +228,9 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
   systemctl daemon-reload
   if [[ "${START_SERVICE}" -eq 1 ]]; then
-    systemctl enable --now banprop.service
-    echo "==> banprop.service enabled and started"
+    systemctl enable banprop.service
+    systemctl restart banprop.service
+    echo "==> banprop.service enabled and restarted"
   else
     echo "==> skipped service start (--no-start)"
   fi
