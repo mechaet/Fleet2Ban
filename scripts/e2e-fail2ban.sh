@@ -58,6 +58,9 @@ python3 - <<PY
 from pathlib import Path
 action = Path("${ROOT}/deploy/fail2ban/action.d/banhub.conf").read_text()
 jail = Path("${ROOT}/deploy/fail2ban/jail.d/fleet2ban.conf").read_text()
+filt = Path("${ROOT}/deploy/fail2ban/filter.d/fleet2ban.conf").read_text()
+assert "failregex = ^fleet2ban-never-match-this-line <HOST>$" in filt
+assert "<HOST>" in filt
 assert "norestored = 1" in action
 assert "actionflush = true" in action
 assert "banhub[name=%(__name__)s]" in action
