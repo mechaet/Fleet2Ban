@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3-alpha
+
+- The shipped `fleet2ban` filter now uses `failregex = ^fleet2ban-never-match-this-line <HOST>$` so Fail2Ban 1.1.0+ accepts it (it requires a `<HOST>` failure-id group) while still never matching real log lines.
+- `scripts/install-agent.sh` validates Fail2Ban with `fail2ban-client -t` before reload and exits without reloading if validation fails, so a bad config cannot tear down running jails.
+
 ## 0.2.2-alpha
 
 Follow-up fixes from the 0.2.1-alpha review.

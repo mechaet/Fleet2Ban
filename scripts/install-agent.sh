@@ -205,9 +205,15 @@ if [[ -d /etc/fail2ban ]]; then
     echo "==> poll mode: skipping banhub.conf action install"
   fi
   if command -v fail2ban-client >/dev/null 2>&1; then
-    fail2ban-client reload || systemctl reload fail2ban || true
+    echo "==> validating fail2ban configuration before reload"
+    if ! fail2ban-client -t; then
+      echo "fail2ban configuration test failed; refusing to reload so running jails stay up" >&2
+      exit 1
+    fi
+    fail2ban-client reload
   elif command -v systemctl >/dev/null 2>&1; then
-    systemctl reload fail2ban || true
+    echo "fail2ban-client not found; cannot validate configuration before reload" >&2
+    exit 1
   fi
 else
   echo "    /etc/fail2ban not found; install fail2ban and copy deploy/fail2ban files later"

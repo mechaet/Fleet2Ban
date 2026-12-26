@@ -433,6 +433,8 @@ def test_fail2ban_configs_parse_if_available() -> None:
         pytest.skip("fail2ban is not installed")
     action = Path("/workspace/deploy/fail2ban/action.d/banhub.conf").read_text(encoding="utf-8")
     jail = Path("/workspace/deploy/fail2ban/jail.d/fleet2ban.conf").read_text(encoding="utf-8")
+    filt = Path("/workspace/deploy/fail2ban/filter.d/fleet2ban.conf").read_text(encoding="utf-8")
+    assert "<HOST>" in filt
     assert "norestored = 1" in action
     assert "actionflush = true" in action
     assert "banhub[name=%(__name__)s]" in action
